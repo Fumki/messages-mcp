@@ -1,0 +1,31 @@
+# Conversations à exclure. Elles ne sont jamais stockées, et si tu en ajoutes une
+# ici plus tard, ses messages déjà stockés sont supprimés (prise en compte en ~3 s,
+# sans redémarrer).
+#
+# Formats acceptés (une ligne par règle, entre guillemets) :
+#   "+33 6 12 34 56 78"     WhatsApp : un numéro (mets l'indicatif si tu peux)
+#   "1203630...@g.us"       WhatsApp : l'id d'un groupe (voir : npm run chats)
+#   "Maman"                 un nom exact de conversation (majuscules et accents ignorés)
+#   "contains:famille"      toute conversation dont le nom contient ce texte
+#   "id:123456789012345678" un id exact (salon Discord ou discussion WhatsApp)
+#   "guild:Nom ou id"       Discord : tout un serveur
+#   "channel:Nom ou id"     Discord : un salon ou un fil
+#
+# Conseil : pour les conversations vraiment privées, préfère un numéro ou un id à
+# un nom. Un nom peut ne pas être connu au tout premier message d'une conversation.
+exclude:
+  whatsapp:
+    # - "+33 6 12 34 56 78"
+    # - "contains:famille"
+  discord:
+    # - "guild:123456789012345678"
+    # - "channel:staff-prive"
+
+whatsapp:
+  full_history: true        # récupérer l'historique que WhatsApp envoie à la liaison
+  include_status: false     # statuts (stories) WhatsApp
+  include_channels: false   # chaînes WhatsApp suivies
+
+discord:
+  backfill_per_channel: 1000  # messages d'historique récupérés par salon au démarrage
+  include_threads: true       # lire aussi les fils actifs
