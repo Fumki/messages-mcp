@@ -6,6 +6,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   getContentType,
   isJidBroadcast,
   isJidGroup,
@@ -220,15 +221,24 @@ let stopping = false;
 
 export async function startWhatsApp(logger) {
   log = logger.child({ src: 'whatsapp' });
+  log.info('WhatsApp : démarrage');
   const { state, saveCreds } = await useMultiFileAuthState(path.join(DATA_DIR, 'whatsapp-auth'));
+  // WhatsApp refuses clients that announce an old version (code 405), so ask WhatsApp Web for the current one.
   let version;
-  try {
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000));
-    ({ version } = await Promise.race([fetchLatestBaileysVersion(), timeout]));
-  } catch { /* use the version bundled with Baileys */ }
+  const within = (p, ms) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('délai dépassé')), ms))]);
+  for (const [name, fetchVersion] of [['web.whatsapp.com', fetchLatestWaWebVersion], ['Baileys', fetchLatestBaileysVersion]]) {
+    try {
+      const r = await within(fetchVersion(), 8000);
+      if (r?.isLatest && r.version) { version = r.version; log.info({ version: version.join('.') }, `version WhatsApp Web lue sur ${name}`); break; }
+      log.warn({ err: r?.error?.message || 'inconnue' }, `version WhatsApp Web non lue sur ${name}`);
+    } catch (err) {
+      log.warn({ err: err.message }, `version WhatsApp Web non lue sur ${name}`);
+    }
+  }
 
   const fullHistory = !!getConfig().whatsapp.full_history;
   waState.status = 'connecting';
+  log.info('WhatsApp : connexion en cours, le QR code arrive');
   sock = makeWASocket({
     ...(version ? { version } : {}),
     auth: state,
@@ -271,6 +281,7 @@ export async function startWhatsApp(logger) {
         return;
       }
       waState.status = 'reconnecting';
+      log.warn({ code, err: waState.lastError }, `WhatsApp coupé (code ${code ?? '?'}), nouvel essai dans 5 s`);
       if (!stopping) setTimeout(() => startWhatsApp(logger).catch(e => log.error(e)), 5000);
     }
   });

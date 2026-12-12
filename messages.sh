@@ -9,7 +9,7 @@
 #   ./messages.sh logs          suivre les logs
 #   ./messages.sh whatsapp      relier WhatsApp de nouveau (nouveau QR code)
 #   ./messages.sh discord       brancher ou changer le bot Discord
-#   ./messages.sh maj           reconstruire après une mise à jour du code
+#   ./messages.sh maj           télécharger la dernière version et redémarrer
 #   ./messages.sh arreter       tout arrêter
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -152,32 +152,56 @@ setup_discord() {
 }
 
 # ----------------------------------------------------------------- whatsapp ---
-show_whatsapp_qr() {
+show_whatsapp_qr() { # [since] : read logs from this time (taken before the container starts)
+  local since="${1:-$(date -u -d '-10 seconds' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-10S +%Y-%m-%dT%H:%M:%SZ)}"
   say ""
   say "Sur ton téléphone : WhatsApp > Réglages > Appareils connectés > Connecter un appareil."
   say "Scanne le QR code qui va s'afficher. Il change toutes les 20 secondes, scanne le dernier."
   say "(Ctrl+C pour arrêter d'attendre, le serveur continue de tourner.)"
   say ""
-  local since; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  # Show the QR blocks (non JSON lines), stop once WhatsApp says it is connected.
-  local to=""; command -v timeout >/dev/null && to="timeout 600"
-  ( $to $DOCKER compose logs -f --no-log-prefix --since "$since" messages-mcp 2>/dev/null || true ) |
-  while IFS= read -r line; do
-    case "$line" in
-      *'"WhatsApp connecté"'*) ok "WhatsApp relié"; break ;;
-      *'déconnecté cet appareil'*) warn "WhatsApp a refusé la liaison. Relance : ./messages.sh whatsapp"; break ;;
-      '{'*) ;;
-      *) printf '%s\n' "$line" ;;
-    esac
-  done || true
+  local to=""; command -v timeout >/dev/null && to="timeout --foreground 600"
+  trap ':' INT   # Ctrl+C stops the wait only, not the whole script
+  # Show the QR blocks (non JSON lines) and WhatsApp warnings, stop once WhatsApp says it is connected.
+  ( $to $DOCKER compose logs -f --no-log-prefix --since "$since" messages-mcp 2>&1 || true ) | {
+    local seen_qr=0 waited=0 last="" line msg err rc
+    while :; do
+      IFS= read -r -t 30 line; rc=$?
+      if [ "$rc" -ne 0 ]; then
+        [ "$rc" -gt 128 ] || break   # end of the logs
+        waited=$((waited + 30))
+        [ "$seen_qr" = 0 ] && warn "Toujours pas de QR après ${waited} s. Le serveur tourne-t-il ? Regarde : ./messages.sh logs"
+        continue
+      fi
+      case "$line" in
+        *'"WhatsApp connecté"'*) ok "WhatsApp relié"; break ;;
+        *'déconnecté cet appareil'*) warn "WhatsApp a refusé la liaison. Relance : ./messages.sh whatsapp"; break ;;
+        *'"msg":"Scanne ce QR'*) seen_qr=1 ;;
+        '{'*)
+          if [[ "$line" =~ \"level\":(40|50|60) ]]; then
+            msg=$(printf '%s' "$line" | sed -n 's/.*"msg":"\([^"]*\)".*/\1/p')
+            err=$(printf '%s' "$line" | sed -n 's/.*"err":"\([^"]*\)".*/\1/p')
+            [ -n "$err" ] && msg="$msg ($err)"
+            [ -n "$msg" ] && [ "$msg" != "$last" ] && warn "$msg"
+            last="$msg"
+          elif [[ "$line" == *'"src":"whatsapp"'* ]]; then
+            msg=$(printf '%s' "$line" | sed -n 's/.*"msg":"\([^"]*\)".*/\1/p')
+            [ -n "$msg" ] && say "  $msg"
+          fi ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done
+  } || true
+  trap - INT
+  say ""
 }
 
 relink_whatsapp() {
   yes_default "Ça va délier l'appareil actuel et afficher un nouveau QR code. Continuer ?" || exit 0
   dc stop messages-mcp
   $SUDO rm -rf data/whatsapp-auth
+  local since; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   dc up -d messages-mcp
-  show_whatsapp_qr
+  show_whatsapp_qr "$since"
 }
 
 # ------------------------------------------------------------------ tunnels ---
@@ -279,9 +303,10 @@ install() {
   if [ -z "$(env_get TUNNEL_MODE)" ]; then choose_tunnel; else ok "Tunnel déjà choisi : $(env_get TUNNEL_MODE)"; fi
 
   step "5/5 Démarrage"
+  local since; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   dc up -d --build
   ok "Serveur lancé"
-  [ "$WA" = 1 ] && show_whatsapp_qr
+  [ "$WA" = 1 ] && show_whatsapp_qr "$since"
 
   wait_for_url || true
   show_url || true
@@ -300,7 +325,11 @@ case "${1:-}" in
   logs)           dc logs -f --tail 100 ;;
   whatsapp)       env_set WHATSAPP_ENABLED true; relink_whatsapp ;;
   discord)        setup_discord; dc up -d messages-mcp ;;
-  maj)            dc pull --ignore-buildable 2>/dev/null || true; dc up -d --build ;;
+  maj)            say "Téléchargement de la dernière version du code…"
+                  curl -fsSL "https://github.com/${REPO:-Fumki/messages-mcp}/archive/refs/heads/main.tar.gz" | tar -xz --strip-components=1 \
+                    && exec bash ./messages.sh _rebuild ;;
+  _rebuild)       chmod +x messages.sh install.sh get.sh 2>/dev/null || true
+                  dc pull --ignore-buildable 2>/dev/null || true; dc up -d --build; ok "Mis à jour" ;;
   arreter)        dc down ;;
   *)              sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac
