@@ -79,10 +79,24 @@ show_url() {
 }
 
 # ------------------------------------------------------------------- docker ---
+docker_running() {
+  docker_cmd info >/dev/null 2>&1 && return
+  if [ "$(uname -s)" = Darwin ]; then
+    die "Docker Desktop n'est pas lancé. Ouvre l'app Docker, attends qu'elle affiche « Engine running », puis relance la même commande."
+  fi
+  $SUDO systemctl start docker 2>/dev/null || true
+  sleep 2; pick_docker
+  docker_cmd info >/dev/null 2>&1 || die "Docker est installé mais ne tourne pas. Lance « sudo systemctl start docker », puis relance la même commande."
+}
+
 ensure_docker() {
   if command -v docker >/dev/null && docker_cmd compose version >/dev/null 2>&1; then
-    ok "Docker est là"
+    docker_running
+    ok "Docker est là et tourne"
     return
+  fi
+  if [ "$(uname -s)" = Darwin ]; then
+    die "Docker n'est pas installé sur ce Mac. Installe Docker Desktop (https://www.docker.com/products/docker-desktop/), ouvre-le, puis relance la même commande."
   fi
   warn "Docker (avec docker compose) n'est pas installé sur ce serveur."
   yes_default "L'installer maintenant avec le script officiel de Docker ?" || die "Installe Docker, puis relance ./install.sh"
@@ -91,14 +105,18 @@ ensure_docker() {
   $SUDO systemctl enable --now docker 2>/dev/null || true
   pick_docker
   docker_cmd compose version >/dev/null 2>&1 || die "Docker compose ne répond pas après l'installation."
+  docker_running
   ok "Docker installé"
 }
+
+owner_uid() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
 
 prepare_dirs() {
   mkdir -p data config
   [ -f config/config.yaml ] || cp config/config.example.yaml config/config.yaml
-  # The container runs as user 1000.
-  if [ "$(stat -c %u data)" != "1000" ] || [ "$(stat -c %u config)" != "1000" ] || [ "$(stat -c %u config/config.yaml)" != "1000" ]; then
+  # The container runs as user 1000. Docker Desktop on a Mac maps file owners by itself.
+  [ "$(uname -s)" = Darwin ] && return
+  if [ "$(owner_uid data)" != "1000" ] || [ "$(owner_uid config)" != "1000" ] || [ "$(owner_uid config/config.yaml)" != "1000" ]; then
     $SUDO chown -R 1000:1000 data config
   fi
 }
@@ -121,7 +139,7 @@ setup_discord() {
   local part app_id
   part=$(printf '%s' "$tok" | cut -d. -f1 | tr '_-' '/+')
   while [ $(( ${#part} % 4 )) -ne 0 ]; do part="$part="; done
-  app_id=$(printf '%s' "$part" | base64 -d 2>/dev/null || true)
+  app_id=$(printf '%s' "$part" | base64 -d 2>/dev/null || printf '%s' "$part" | base64 -D 2>/dev/null || true)
   if [[ "$app_id" =~ ^[0-9]{15,22}$ ]]; then
     say ""
     say "  4. Invite le bot sur chaque serveur avec ce lien (lecture seule) :"
@@ -142,7 +160,8 @@ show_whatsapp_qr() {
   say ""
   local since; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   # Show the QR blocks (non JSON lines), stop once WhatsApp says it is connected.
-  ( timeout 600 $DOCKER compose logs -f --no-log-prefix --since "$since" messages-mcp 2>/dev/null || true ) |
+  local to=""; command -v timeout >/dev/null && to="timeout 600"
+  ( $to $DOCKER compose logs -f --no-log-prefix --since "$since" messages-mcp 2>/dev/null || true ) |
   while IFS= read -r line; do
     case "$line" in
       *'"WhatsApp connecté"'*) ok "WhatsApp relié"; break ;;
