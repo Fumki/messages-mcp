@@ -1,5 +1,6 @@
 // WhatsApp ingestion through a "linked device" (Baileys). Read only: this file
 // never calls a send function. Messages of excluded chats are never stored.
+import fs from 'node:fs';
 import path from 'node:path';
 import qrcode from 'qrcode-terminal';
 import makeWASocket, {
@@ -222,6 +223,10 @@ let stopping = false;
 // which still gets the full history. If that keeps failing before any QR, fall back to a plain browser.
 let cutsBeforeQr = 0;
 let qrSeen = false;
+let justPaired = false;
+// "browser" once WhatsApp has refused the desktop identity; kept across restarts.
+const MODE_FILE = () => path.join(DATA_DIR, 'whatsapp-mode');
+const browserMode = () => { try { return fs.readFileSync(MODE_FILE(), 'utf8').trim() === 'browser'; } catch { return false; } };
 
 export async function startWhatsApp(logger) {
   log = logger.child({ src: 'whatsapp' });
@@ -247,7 +252,7 @@ export async function startWhatsApp(logger) {
     ...(version ? { version } : {}),
     auth: state,
     logger: log.child({ lib: 'baileys' }, { level: 'warn' }),
-    browser: cutsBeforeQr >= 3 && !qrSeen && !state.creds.registered ? Browsers.windows('Chrome') : Browsers.windows('Desktop'),
+    browser: browserMode() || (cutsBeforeQr >= 3 && !qrSeen && !state.creds.registered) ? Browsers.windows('Chrome') : Browsers.windows('Desktop'),
     markOnlineOnConnect: false,          // don't show you as "online"
     syncFullHistory: fullHistory,
     shouldSyncHistoryMessage: () => fullHistory,
@@ -256,7 +261,8 @@ export async function startWhatsApp(logger) {
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr, isNewLogin }) => {
+    if (isNewLogin) { justPaired = true; log.info('QR scanné, WhatsApp finalise la liaison'); }
     if (qr) {
       qrSeen = true;
       waState.qr = qr;
@@ -268,6 +274,7 @@ export async function startWhatsApp(logger) {
       waState.status = 'connected';
       waState.qr = null;
       waState.me = jidNormalizedUser(sock.user?.id);
+      justPaired = false;
       if (sock.user?.lid) rememberLid(sock.user.lid, sock.user.id);
       log.info({ me: waState.me }, 'WhatsApp connecté');
       try {
@@ -279,10 +286,21 @@ export async function startWhatsApp(logger) {
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
-      waState.lastError = lastDisconnect?.error?.message || null;
+      const data = lastDisconnect?.error?.data;
+      const detail = data?.tag ? [data.tag, data.attrs?.type || data.attrs?.reason].filter(Boolean).join(' ') : '';
+      waState.lastError = [lastDisconnect?.error?.message, detail].filter(Boolean).join(' / ') || null;
+      if (code === DisconnectReason.loggedOut && justPaired && !browserMode()) {
+        // WhatsApp dropped the desktop identity right after the scan: start over as a plain browser.
+        justPaired = false; qrSeen = false; cutsBeforeQr = 0;
+        try { fs.writeFileSync(MODE_FILE(), 'browser\n'); } catch {}
+        fs.rmSync(path.join(DATA_DIR, 'whatsapp-auth'), { recursive: true, force: true });
+        log.warn({ err: waState.lastError }, 'WhatsApp a refusé le mode bureau juste après le scan. Nouveau QR en mode navigateur dans 5 s : rescanne-le');
+        if (!stopping) setTimeout(() => startWhatsApp(logger).catch(e => log.error(e)), 5000);
+        return;
+      }
       if (code === DisconnectReason.loggedOut) {
         waState.status = 'logged_out';
-        log.error('WhatsApp a déconnecté cet appareil. Supprime data/whatsapp-auth puis relance pour rescanner le QR.');
+        log.error({ err: waState.lastError }, 'WhatsApp a déconnecté cet appareil. Supprime data/whatsapp-auth puis relance pour rescanner le QR.');
         return;
       }
       waState.status = 'reconnecting';
