@@ -218,6 +218,10 @@ function ingestChats(chats = []) {
 let log;
 let sock;
 let stopping = false;
+// WhatsApp cuts "Mac OS Desktop" clients before the QR (code 428), so present as Windows Desktop,
+// which still gets the full history. If that keeps failing before any QR, fall back to a plain browser.
+let cutsBeforeQr = 0;
+let qrSeen = false;
 
 export async function startWhatsApp(logger) {
   log = logger.child({ src: 'whatsapp' });
@@ -243,7 +247,7 @@ export async function startWhatsApp(logger) {
     ...(version ? { version } : {}),
     auth: state,
     logger: log.child({ lib: 'baileys' }, { level: 'warn' }),
-    browser: Browsers.macOS('Desktop'),
+    browser: cutsBeforeQr >= 3 && !qrSeen && !state.creds.registered ? Browsers.windows('Chrome') : Browsers.windows('Desktop'),
     markOnlineOnConnect: false,          // don't show you as "online"
     syncFullHistory: fullHistory,
     shouldSyncHistoryMessage: () => fullHistory,
@@ -254,6 +258,7 @@ export async function startWhatsApp(logger) {
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
+      qrSeen = true;
       waState.qr = qr;
       waState.status = 'waiting_for_qr';
       log.info('Scanne ce QR code dans WhatsApp > Appareils connectés > Connecter un appareil :');
@@ -281,6 +286,10 @@ export async function startWhatsApp(logger) {
         return;
       }
       waState.status = 'reconnecting';
+      if (!qrSeen) {
+        cutsBeforeQr++;
+        if (cutsBeforeQr === 3) log.warn('WhatsApp refuse le mode bureau, essai en mode navigateur (historique plus court)');
+      }
       log.warn({ code, err: waState.lastError }, `WhatsApp coupé (code ${code ?? '?'}), nouvel essai dans 5 s`);
       if (!stopping) setTimeout(() => startWhatsApp(logger).catch(e => log.error(e)), 5000);
     }
